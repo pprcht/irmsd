@@ -680,6 +680,11 @@ contains  !> MODULE PROCEDURES START HERE
         real(wp) :: tmprmsd_sym_best(32)
         real(wp) :: best_cost,trial_cost
         integer :: uniquenesscase_best,trial
+        real(wp) :: rotconst1(3),anchor_cost
+        real(wp),allocatable :: xyz_anchor(:,:)
+        integer,allocatable :: order_anchor(:)
+        integer :: nearcase
+        logical :: anchor_ok
 
         allocate (xyz_pristine(3,mol%nat),source=mol%xyz)
         best_cost = inf
@@ -696,6 +701,7 @@ contains  !> MODULE PROCEDURES START HERE
             call axis_4_equal_mass(mol%nat,mol%at,mol%xyz,rotconst)
           end if
           call min_rmsd_rotcheck_unique(rotconst,uniquenesscase)
+          if (trial == 1) rotconst1 = rotconst
 
           !> Running the checks and check of uniqueness of rotational axes
           call min_rmsd_rotcheck_permute(ref,mol,cptr,tmprmsd_sym,1,uniquenesscase)
@@ -733,6 +739,29 @@ contains  !> MODULE PROCEDURES START HERE
             uniquenesscase_best = uniquenesscase
           end if
         end do
+
+        !> trial = 3: anchor-based pre-alignment for (near-)spherical tops.
+        !> Within 10% of each other, the principal axes are no reliable frame
+        !> and the 90/180 degree turns above can miss the match entirely
+        !> (e.g. M8L6 pseudo-cubes). Three atoms of the smallest group of
+        !> symmetry-equivalent atoms in ref are mapped onto every ordered
+        !> triple of the same group in mol, mol is superimposed on them, and
+        !> the usual LSAP over all ranks gives the cost. As above, it is kept
+        !> only if its cost is lower.
+        call min_rmsd_rotcheck_unique(rotconst1,nearcase,thr=0.1_wp)
+        if (nearcase /= 0) then
+          allocate (xyz_anchor(3,mol%nat),order_anchor(mol%nat))
+          call min_rmsd_anchor_trial(ref,mol,cptr,xyz_pristine,anchor_cost, &
+          &                          xyz_anchor,order_anchor,anchor_ok)
+          if (anchor_ok.and.anchor_cost < best_cost) then
+            best_cost = anchor_cost
+            xyz_best = xyz_anchor  !> already mirrored if that fitted better
+            order_bkup_best(:,1) = order_anchor
+            tmprmsd_sym_best(:) = inf
+            tmprmsd_sym_best(1) = anchor_cost  !> index 1: no further turns below
+          end if
+          mol%xyz = xyz_pristine
+        end if
 
         !> restore the winning trial's state; the code below runs unchanged on it
         mol%xyz = xyz_best
@@ -1023,6 +1052,178 @@ contains  !> MODULE PROCEDURES START HERE
     end do
 
   end subroutine min_rmsd_iterate_through_groups
+
+!========================================================================================!
+
+  subroutine min_rmsd_anchor_trial(ref,mol,cptr,xyz0,cost,xyz_out,order_out,ok)
+    !***********************************************************************
+    !* Pre-alignment on an anchor group, for (near-)spherical tops.
+    !* The anchor is the smallest group of symmetry-equivalent atoms
+    !* (same rank, 3 to maxanchor atoms) that spans a plane. Three
+    !* well-separated anchor atoms of ref (i0, the atom farthest from it,
+    !* and the one farthest from that line) are matched to every ordered
+    !* triple of anchor atoms in mol (and its mirror image if stereocheck),
+    !* mol is superimposed on that triple, and the LSAP over all ranks
+    !* gives the cost. Returns the lowest cost, the superimposed (and
+    !* possibly mirrored) coordinates and the matching order.
+    !*   xyz0 : mol coordinates before any pre-alignment
+    !***********************************************************************
+    implicit none
+    type(coord),intent(in) :: ref
+    type(coord),intent(inout) :: mol
+    type(rmsd_cache),intent(inout),target :: cptr
+    real(wp),intent(in) :: xyz0(:,:)
+    real(wp),intent(out) :: cost
+    real(wp),intent(out) :: xyz_out(:,:)
+    integer,intent(out) :: order_out(:)
+    logical,intent(out) :: ok
+    integer,parameter :: maxanchor = 12
+    integer,parameter :: nkeep = 10  !> triples passed on to the full LSAP
+    integer :: ntrip,jj,q,p0
+    integer,allocatable :: trip(:,:)
+    real(wp),allocatable :: tcost(:)
+    real(wp) :: dmin
+    integer :: rr,ranchor,nmem,ii,a,b,c,i0,i1,i2,k,imir,nmir
+    integer :: members(maxanchor)
+    real(wp) :: best,val,area,d,U(3,3),err,cm(3),cr(3)
+    real(wp) :: r3(3,3),m3(3,3),gdum(3,3),xs(3,size(xyz0,2))
+    real(wp),parameter :: minarea = 0.5_wp  !> Angstrom^2, anchors must span a plane
+
+    ok = .false.
+    cost = inf
+    !> anchor group: smallest rank with 3..maxanchor atoms that spans a plane
+    ranchor = 0
+    nmem = huge(nmem)
+    do rr = 1,cptr%nranks
+      if (cptr%ngroup(rr) < 3.or.cptr%ngroup(rr) > maxanchor) cycle
+      if (cptr%ngroup(rr) >= nmem) cycle
+      k = 0
+      do ii = 1,ref%nat
+        if (cptr%rank(ii,1) == rr) then
+          k = k+1
+          members(k) = ii
+        end if
+      end do
+      call pick_three(ref%xyz,members(1:k),i0,i1,i2,area)
+      if (area < minarea) cycle
+      ranchor = rr
+      nmem = k
+    end do
+    if (ranchor == 0) return
+
+    k = 0
+    do ii = 1,ref%nat
+      if (cptr%rank(ii,1) == ranchor) then
+        k = k+1
+        members(k) = ii
+      end if
+    end do
+    call pick_three(ref%xyz,members(1:nmem),i0,i1,i2,area)
+    r3(:,1) = ref%xyz(:,i0)
+    r3(:,2) = ref%xyz(:,i1)
+    r3(:,3) = ref%xyz(:,i2)
+    cr = sum(r3,2)/3.0_wp
+
+    nmir = 1
+    if (cptr%stereocheck) nmir = 2
+    !> 1) cheap pre-screen: superimpose on each triple and score the anchor
+    !>    group alone (each ref anchor to its nearest mol anchor)
+    allocate (trip(4,2*nmem**3),tcost(2*nmem**3))
+    ntrip = 0
+    do imir = 1,nmir
+      xs = xyz0
+      if (imir == 2) xs(3,:) = -xs(3,:)
+      do a = 1,mol%nat
+        if (cptr%rank(a,2) /= ranchor) cycle
+        do b = 1,mol%nat
+          if (cptr%rank(b,2) /= ranchor.or.b == a) cycle
+          do c = 1,mol%nat
+            if (cptr%rank(c,2) /= ranchor.or.c == a.or.c == b) cycle
+            call triple_frame(xs,a,b,c,U,cm,err)
+            if (err < 0.0_wp) cycle
+            val = 0.0_wp
+            do jj = 1,nmem
+              dmin = inf
+              do q = 1,mol%nat
+                if (cptr%rank(q,2) /= ranchor) cycle
+                dmin = min(dmin,sum((matmul(U,xs(:,q)-cm)+cr-ref%xyz(:,members(jj)))**2))
+              end do
+              val = val+dmin
+            end do
+            ntrip = ntrip+1
+            trip(:,ntrip) = [a,b,c,imir]
+            tcost(ntrip) = val
+          end do
+        end do
+      end do
+    end do
+
+    !> 2) full LSAP over all ranks for the nkeep best triples
+    best = inf
+    do k = 1,min(nkeep,ntrip)
+      p0 = minloc(tcost(1:ntrip),1)
+      tcost(p0) = inf
+      xs = xyz0
+      if (trip(4,p0) == 2) xs(3,:) = -xs(3,:)
+      call triple_frame(xs,trip(1,p0),trip(2,p0),trip(3,p0),U,cm,err)
+      do ii = 1,mol%nat
+        mol%xyz(:,ii) = matmul(U,xs(:,ii)-cm)+cr
+      end do
+      call min_rmsd_iterate_through_groups(ref,mol,cptr,val)
+      if (val < best) then
+        best = val
+        xyz_out = mol%xyz
+        order_out = cptr%iwork(1:mol%nat)
+        ok = .true.
+      end if
+    end do
+    cost = best
+
+  contains
+    subroutine triple_frame(xyz,ia,ib,ic,Um,cmol,er)
+      !> rotation Um and centre cmol that superimpose atoms ia,ib,ic of xyz on r3
+      real(wp),intent(in) :: xyz(:,:)
+      integer,intent(in) :: ia,ib,ic
+      real(wp),intent(out) :: Um(3,3),cmol(3),er
+      m3(:,1) = xyz(:,ia)
+      m3(:,2) = xyz(:,ib)
+      m3(:,3) = xyz(:,ic)
+      cmol = sum(m3,2)/3.0_wp
+      call rmsd_core(3,m3,r3,.true.,Um,er,.false.,gdum,cptr%ccache)
+    end subroutine triple_frame
+
+    subroutine pick_three(xyz,idx,j0,j1,j2,ar)
+      !> j0 = first atom, j1 = farthest from j0, j2 = farthest from the line j0-j1
+      real(wp),intent(in) :: xyz(:,:)
+      integer,intent(in) :: idx(:)
+      integer,intent(out) :: j0,j1,j2
+      real(wp),intent(out) :: ar
+      integer :: q
+      real(wp) :: v(3),w(3),cr3(3),dd
+      j0 = idx(1)
+      j1 = idx(1)
+      d = -1.0_wp
+      do q = 1,size(idx)
+        dd = sum((xyz(:,idx(q))-xyz(:,j0))**2)
+        if (dd > d) then
+          d = dd
+          j1 = idx(q)
+        end if
+      end do
+      j2 = idx(1)
+      ar = -1.0_wp
+      v = xyz(:,j1)-xyz(:,j0)
+      do q = 1,size(idx)
+        w = xyz(:,idx(q))-xyz(:,j0)
+        cr3 = [v(2)*w(3)-v(3)*w(2),v(3)*w(1)-v(1)*w(3),v(1)*w(2)-v(2)*w(1)]
+        dd = 0.5_wp*sqrt(sum(cr3**2))
+        if (dd > ar) then
+          ar = dd
+          j2 = idx(q)
+        end if
+      end do
+    end subroutine pick_three
+  end subroutine min_rmsd_anchor_trial
 
 !========================================================================================!
 
